@@ -1,0 +1,12 @@
+# Python 3.12, 64-bit
+streamlit==1.50.0
+pandas==2.3.3
+numpy==2.3.5
+xgboost==2.1.4
+scikit-learn==1.7.2
+joblib==1.5.2
+threadpoolctl==3.6.0
+fpdf2==2.8.7
+uharfbuzz==0.53.3
+openpyxl==3.1.5
+defusedxml==0.7.1

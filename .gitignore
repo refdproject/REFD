@@ -1,0 +1,7 @@
+.venv/
+environment/
+__pycache__/
+*.pyc
+.streamlit/secrets.toml
+.env
+team.openrouter
