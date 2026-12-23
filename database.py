@@ -249,6 +249,15 @@ class Database:
     def set_threshold(self, value):
         self.connection.execute("UPDATE settings SET threshold=? WHERE id=1", (value,))
 
+    def discussion_admin(self):
+        # This reserved identifier is not an email and cannot be registered publicly.
+        self.connection.execute(
+            "INSERT INTO users(email,name,admin) VALUES('admin','إدارة رفد',1) ON CONFLICT(email) DO NOTHING")
+        user = self.user_by_email("admin")
+        if not user["admin"]:
+            raise ValueError("حساب الإدارة غير مفعّل.")
+        return user["id"]
+
     def grant_admin(self, email):
         return self.connection.execute("UPDATE users SET admin=1 WHERE email=?", (email,)).rowcount
 

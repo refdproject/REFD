@@ -22,6 +22,20 @@ from model import ROOT, predict
 from seasonal_offers import riyadh_today
 
 
+# A short-lived, high-entropy invitation protects the discussion account.
+# Only the digest of the invitation and the two form fields is deployed.
+ADMIN_INVITE_HASH = "616784f948430ad3a94510655f27d4bbaeb6adaa0a95d190f967e7dd31d5106f"
+ADMIN_INVITE_END = 1798318800  # 27 December 2026, 00:00 Riyadh
+
+
+def verify_admin_invite(data, now):
+    fields = [data.get(k) for k in ("invite", "username", "password")]
+    if (now >= ADMIN_INVITE_END or not all(isinstance(v, str) and 0 < len(v) <= 128 and "\x00" not in v for v in fields)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{43}", fields[0])
+            or not hmac.compare_digest(digest("\x00".join(fields)), ADMIN_INVITE_HASH)):
+        raise ValueError("تعذّر الدخول. افتح رابط الإدارة الخاص وتأكد من بيانات الدخول.")
+
+
 def initialize():
     Database.initialize(DATABASE)
 
@@ -269,7 +283,11 @@ class API(web.RequestHandler):
 
     async def sign_in(self, db, action, data):
         now = int(time.time())
-        if action == "demo":
+        lifetime = 43200
+        if action == "adminlogin":
+            verify_admin_invite(data, now)
+            lifetime = min(3600, ADMIN_INVITE_END - now)
+        elif action == "demo":
             answers = dict(saving_frequency="rarely", unplanned_purchase_frequency="often",
                            budgeting_habit="no_budget", Discount_influence="always", mood_influence="often",
                            mood_shopping_frequency="sometimes", purchase_regret_frequency="always")
@@ -288,7 +306,9 @@ class API(web.RequestHandler):
             salt = user["salt"] if user else secrets.token_bytes(16)
             verifier = await asyncio.to_thread(password_hash, password, salt)
         db.expire_sessions(now)
-        if action == "demo":
+        if action == "adminlogin":
+            uid = db.discussion_admin()
+        elif action == "demo":
             uid = db.create_demo(analysis, now + 43200)
         elif action == "register":
             uid = db.register(email, name, salt, verifier)
@@ -297,10 +317,10 @@ class API(web.RequestHandler):
         else:
             raise ValueError("البريد أو كلمة المرور غير صحيحة.")
         token = secrets.token_urlsafe(32)
-        db.start_session(uid, digest(self.get_cookie("refd_session", "")), digest(token), now + 43200)
-        db.record("دخول تجريبي" if action == "demo" else "دخول مستخدم")
+        db.start_session(uid, digest(self.get_cookie("refd_session", "")), digest(token), now + lifetime)
+        db.record({"demo": "دخول تجريبي", "adminlogin": "دخول الإدارة"}.get(action, "دخول مستخدم"))
         db.commit()
-        self.set_cookie("refd_session", token, httponly=True, samesite="Strict", max_age=43200,
+        self.set_cookie("refd_session", token, httponly=True, samesite="Strict", max_age=lifetime,
                         secure=self.request.protocol == "https")
 
     async def post(self, action):
@@ -311,13 +331,15 @@ class API(web.RequestHandler):
         try:
             data = {} if action == "preview" else json.loads(self.request.body)
             with Database.open(DATABASE) as db:
-                if action in ("register", "login", "demo"):
+                if action in ("register", "login", "demo", "adminlogin"):
                     await self.sign_in(db, action, data)
                     return self.finish({"ok": True})
                 token = self.get_cookie("refd_session", "")
                 user = db.session_user(digest(token))
                 if not user:
                     raise web.HTTPError(401)
+                if user["email"] == "admin" and action not in ("logout", "admin"):
+                    raise web.HTTPError(403)
                 uid = user["id"]
                 profile = json.loads(user["profile"] or "{}")
                 message = ""

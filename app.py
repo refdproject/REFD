@@ -16,7 +16,7 @@ from awareness_report import REPORT_LAYOUT, prediction_pdf
 from browser_reports import show_reports
 from train import TARGET, train_pair
 
-if st.query_params.get("view") == "app":
+if st.query_params.get("view") in ("app", "admin"):
     from cloud import show
     show()
     st.stop()

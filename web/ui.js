@@ -259,7 +259,18 @@ async function refreshPassword(form) {
 }
 
 
+function adminSignIn(){
+  app.scrollTop=0;
+  app.innerHTML='<main class="admin-entry"><section class="box admin-box">'+brand()+
+    '<h1>دخول الإدارة</h1><form id="adminlogin">'+
+    field("اسم المستخدم","username","text","","required maxlength=128 autocomplete=username dir=ltr")+
+    '<label class="field">كلمة المرور<span class="inputwrap">'+icon("LockKeyhole",19)+
+    '<input type="password" dir="ltr" autocomplete="current-password" maxlength="128" name="password" required>'+
+    '<button type="button" data-do="password" aria-label="إظهار كلمة المرور">'+icon("Eye",19)+'</button></span></label>'+
+    submit("دخول لوحة الإدارة","ShieldCheck")+'</form></section></main>';
+}
 function signIn(){
+  if(data?.adminPortal)return adminSignIn();
   clearTimeout(strengthTimer);
   app.scrollTop=0;
   const create=loginMode==="register";
@@ -395,6 +406,12 @@ function header(){
     ${page==="home"||page==="expenses"?button("إضافة مصروف","add","Plus"):page==="insights"?attachment():""}</div></header>`;
 }
 function render(){
+  if(data.adminPortal){
+    if(!data.admin)return adminSignIn();
+    app.innerHTML='<main class="setup admin-console"><div class="row">'+brand()+
+      button("تسجيل الخروج","logout","LogOut","outline")+'</div><h1>لوحة الإدارة</h1>'+adminPage()+'</main>';
+    return;
+  }
   if(data.signedIn===false){signIn();return;}
   if(!data.plan){
     app.innerHTML=`<div class="setup"><div class="row">${brand()}${button("خروج","logout","LogOut","textbtn")}</div>
@@ -730,7 +747,11 @@ async function save(form){
     fields[el.name]=(value/100).toFixed(2);
   }
   let reply;
-  if(form.id==="auth"){
+  if(form.id==="adminlogin"){
+    await request("adminlogin",fields);
+    form.reset();
+    page="admin";month="";
+  }else if(form.id==="auth"){
     if(loginMode==="register" && (!(await refreshPassword(form)) || !updateMatch(form))){
       form.reportValidity();
       return;
