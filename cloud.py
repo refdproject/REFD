@@ -64,11 +64,7 @@ def handle(command):
     route, data = command["action"], command.get("body")
     admin_view = st.query_params.get("view") == "admin"
     if admin_view:
-        if route == "adminlogin":
-            # Only the server adds the private invitation. It never goes into component props.
-            data = {"username": data["username"], "password": data["password"],
-                    "invite": st.session_state.get("refd_invite", "")}
-        elif route not in ("admin", "logout") and not route.startswith("state?"):
+        if route not in ("adminlogin", "admin", "logout") and not route.startswith("state?"):
             raise ValueError()
     elif route == "adminlogin":
         raise ValueError()
@@ -95,8 +91,6 @@ def handle(command):
     result = {**response.json(), "status": response.status_code}
     if admin_view and route.startswith("state?"):
         result["adminPortal"] = True
-    if admin_view and response.ok and route in ("adminlogin", "logout"):
-        st.session_state.pop("refd_invite", None)
     if response.ok and route in ("demo", "login", "register", "logout"):
         forget_demo()
         if route == "demo":
@@ -141,11 +135,6 @@ def show():
             iframe[title*="refd_web"]{height:calc(100dvh - 52px)!important}
         }
         </style>""", unsafe_allow_html=True)
-    if st.query_params.get("view") == "admin" and "invite" in st.query_params:
-        invitation = st.query_params["invite"]
-        if re.fullmatch(r"[A-Za-z0-9_-]{43}", invitation):
-            st.session_state.refd_invite = invitation
-        del st.query_params["invite"]
     client = components.declare_component("refd_web", path=str(mobile.ROOT / "web"))
     last = st.session_state.get("refd_reply", {})
     command = client(reply=last, key="refd_web", default=None)

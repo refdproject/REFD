@@ -22,18 +22,23 @@ from model import ROOT, predict
 from seasonal_offers import riyadh_today
 
 
-# A short-lived, high-entropy invitation protects the discussion account.
-# Only the digest of the invitation and the two form fields is deployed.
-ADMIN_INVITE_HASH = "616784f948430ad3a94510655f27d4bbaeb6adaa0a95d190f967e7dd31d5106f"
-ADMIN_INVITE_END = 1798318800  # 27 December 2026, 00:00 Riyadh
+# Temporary discussion account. Never store the password or place it in a link.
+ADMIN_SALT = bytes.fromhex("ccd88fd5c74361c697e2ad50af70130c")
+ADMIN_VERIFIER = bytes.fromhex("b642ea3171dfbb610c32a506d47ece123bf0b7c17e209dc6436513661ed447bf")
+ADMIN_END = 1798318800  # 27 December 2026, 00:00 Riyadh
 
 
-def verify_admin_invite(data, now):
-    fields = [data.get(k) for k in ("invite", "username", "password")]
-    if (now >= ADMIN_INVITE_END or not all(isinstance(v, str) and 0 < len(v) <= 128 and "\x00" not in v for v in fields)
-            or not re.fullmatch(r"[A-Za-z0-9_-]{43}", fields[0])
-            or not hmac.compare_digest(digest("\x00".join(fields)), ADMIN_INVITE_HASH)):
-        raise ValueError("تعذّر الدخول. افتح رابط الإدارة الخاص وتأكد من بيانات الدخول.")
+async def verify_admin_login(data, now):
+    if now >= ADMIN_END:
+        raise ValueError("انتهت فترة دخول الإدارة للمناقشة.")
+    name, password = data.get("username"), data.get("password")
+    error = "اسم المستخدم أو كلمة المرور غير صحيحة."
+    if (not isinstance(name, str) or name.strip().lower() != "admin"
+            or not isinstance(password, str) or not 15 <= len(password) <= 128):
+        raise ValueError(error)
+    verifier = await asyncio.to_thread(password_hash, password, ADMIN_SALT)
+    if not hmac.compare_digest(verifier, ADMIN_VERIFIER):
+        raise ValueError(error)
 
 
 def initialize():
@@ -285,8 +290,8 @@ class API(web.RequestHandler):
         now = int(time.time())
         lifetime = 43200
         if action == "adminlogin":
-            verify_admin_invite(data, now)
-            lifetime = min(3600, ADMIN_INVITE_END - now)
+            await verify_admin_login(data, now)
+            lifetime = min(3600, ADMIN_END - now)
         elif action == "demo":
             answers = dict(saving_frequency="rarely", unplanned_purchase_frequency="often",
                            budgeting_habit="no_budget", Discount_influence="always", mood_influence="often",
