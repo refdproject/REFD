@@ -23,8 +23,8 @@ from seasonal_offers import riyadh_today
 
 
 # Temporary discussion account. Never store the password or place it in a link.
-ADMIN_SALT = bytes.fromhex("ccd88fd5c74361c697e2ad50af70130c")
-ADMIN_VERIFIER = bytes.fromhex("b642ea3171dfbb610c32a506d47ece123bf0b7c17e209dc6436513661ed447bf")
+ADMIN_SALT = bytes.fromhex("a587781956c824bf6a2b4918fb20cf80")
+ADMIN_VERIFIER = bytes.fromhex("e4a471881037b14f2443ee22056401b5b435df3c5c2852c4e55f5feaf93a14b8")
 ADMIN_END = 1798318800  # 27 December 2026, 00:00 Riyadh
 
 
@@ -34,7 +34,7 @@ async def verify_admin_login(data, now):
     name, password = data.get("username"), data.get("password")
     error = "اسم المستخدم أو كلمة المرور غير صحيحة."
     if (not isinstance(name, str) or name.strip().lower() != "admin"
-            or not isinstance(password, str) or not 15 <= len(password) <= 128):
+            or not isinstance(password, str) or not 5 <= len(password) <= 128):
         raise ValueError(error)
     verifier = await asyncio.to_thread(password_hash, password, ADMIN_SALT)
     if not hmac.compare_digest(verifier, ADMIN_VERIFIER):
