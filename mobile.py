@@ -22,15 +22,12 @@ from model import ROOT, predict
 from seasonal_offers import riyadh_today
 
 
-# Temporary discussion account. Never store the password or place it in a link.
+# Never store the password or place it in a link.
 ADMIN_SALT = bytes.fromhex("a587781956c824bf6a2b4918fb20cf80")
 ADMIN_VERIFIER = bytes.fromhex("e4a471881037b14f2443ee22056401b5b435df3c5c2852c4e55f5feaf93a14b8")
-ADMIN_END = 1798318800  # 27 December 2026, 00:00 Riyadh
 
 
-async def verify_admin_login(data, now):
-    if now >= ADMIN_END:
-        raise ValueError("انتهت فترة دخول الإدارة للمناقشة.")
+async def verify_admin_login(data):
     name, password = data.get("username"), data.get("password")
     error = "اسم المستخدم أو كلمة المرور غير صحيحة."
     if (not isinstance(name, str) or name.strip().lower() != "admin"
@@ -290,8 +287,8 @@ class API(web.RequestHandler):
         now = int(time.time())
         lifetime = 43200
         if action == "adminlogin":
-            await verify_admin_login(data, now)
-            lifetime = min(3600, ADMIN_END - now)
+            await verify_admin_login(data)
+            lifetime = 3600
         elif action == "demo":
             answers = dict(saving_frequency="rarely", unplanned_purchase_frequency="often",
                            budgeting_habit="no_budget", Discount_influence="always", mood_influence="often",
