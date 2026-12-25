@@ -14,7 +14,8 @@ DATABASE = Path(os.environ.get("REFD_DATABASE") or
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
  id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT, salt BLOB, verifier BLOB,
- profile TEXT, analysis TEXT, demo_until INTEGER, admin INTEGER DEFAULT 0);
+ profile TEXT, analysis TEXT, demo_until INTEGER, admin INTEGER DEFAULT 0,
+ is_active INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS sessions(
  token TEXT PRIMARY KEY, uid INTEGER REFERENCES users ON DELETE CASCADE, expires INTEGER);
 CREATE TABLE IF NOT EXISTS plans(
@@ -75,6 +76,13 @@ class Database:
 
     def _migrate(self):
         db = self.connection
+        columns = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
+        if "is_active" not in columns:
+            db.execute("ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
+            if "disabled" in columns:
+                # Preserve suspended accounts when converting the old inverse flag.
+                db.execute("UPDATE users SET is_active=0 WHERE disabled<>0")
+                db.execute("ALTER TABLE users DROP COLUMN disabled")
         db.execute("INSERT OR IGNORE INTO ai_insights(uid,analysis) SELECT id,analysis FROM users WHERE analysis IS NOT NULL")
         db.execute("UPDATE users SET analysis=NULL WHERE analysis IS NOT NULL")
         if "occasion_id" not in {r["name"] for r in db.execute("PRAGMA table_info(offers)")}:
@@ -142,7 +150,7 @@ class Database:
     def session_user(self, token_hash):
         return self.connection.execute("""
             SELECT u.*,a.analysis AS insight FROM users u JOIN sessions s ON u.id=s.uid
-            LEFT JOIN ai_insights a ON a.uid=u.id WHERE token=? AND expires>?
+            LEFT JOIN ai_insights a ON a.uid=u.id WHERE token=? AND expires>? AND u.is_active=1
         """, (token_hash, time.time())).fetchone()
 
     def end_session(self, token_hash, user):
@@ -221,8 +229,8 @@ class Database:
                                        (mood, uid, expense_id)).rowcount
 
     def remove_expense(self, uid, expense_id):
-        self.connection.execute("DELETE FROM expenses WHERE uid=? AND id=?", (uid, expense_id))
-        self.record("حذف مصروف")
+        if self.connection.execute("DELETE FROM expenses WHERE uid=? AND id=?", (uid, expense_id)).rowcount:
+            self.record("حذف مصروف")
 
     # Offers and administration
     def offers(self):
@@ -232,16 +240,30 @@ class Database:
         """)
         return [dict(row) for row in rows]
 
-    def save_offer(self, name, start, end, title, code, price, discount):
+    def save_offer(self, name, start, end, title, code, price, discount, offer_id=None):
+        # The admin write transaction keeps the code check and the save together.
+        duplicate = self.connection.execute(
+            "SELECT 1 FROM offers WHERE code=? COLLATE NOCASE AND id IS NOT ?", (code, offer_id))
+        if duplicate.fetchone():
+            raise ValueError("رمز الخصم مستخدم في عرض آخر. اختر رمزًا مختلفًا.")
         key = self._occasion_id(name, start, end)
-        self.connection.execute("""
-            INSERT INTO offers(occasion_id,title,code,price,discount) VALUES(?,?,?,?,?)
-            ON CONFLICT(code) DO UPDATE SET occasion_id=excluded.occasion_id,title=excluded.title,
-            price=excluded.price,discount=excluded.discount
-        """, (key, title, code, price, discount))
+        values = (key, title, code, price, discount)
+        if offer_id is None:
+            self.connection.execute(
+                "INSERT INTO offers(occasion_id,title,code,price,discount) VALUES(?,?,?,?,?)", values)
+        else:
+            result = self.connection.execute("""
+                UPDATE offers SET occasion_id=?, title=?, code=?, price=?, discount=? WHERE id=?
+            """, (*values, offer_id))
+            if not result.rowcount:
+                raise ValueError("هذا العرض لم يعد موجودًا. حدّث قائمة العروض.")
 
     def remove_offer(self, offer_id):
+        offer = self.connection.execute("SELECT title FROM offers WHERE id=?", (offer_id,)).fetchone()
+        if not offer:
+            raise ValueError("هذا العرض لم يعد موجودًا. حدّث قائمة العروض.")
         self.connection.execute("DELETE FROM offers WHERE id=?", (offer_id,))
+        return offer["title"]
 
     def threshold(self):
         return self.connection.execute("SELECT threshold FROM settings WHERE id=1").fetchone()[0]
@@ -262,10 +284,67 @@ class Database:
         return self.connection.execute("UPDATE users SET admin=1 WHERE email=?", (email,)).rowcount
 
     def count_accounts(self):
-        return self.connection.execute("SELECT COUNT(*) FROM users WHERE demo_until IS NULL").fetchone()[0]
+        return self.connection.execute("SELECT COUNT(*) FROM users WHERE demo_until IS NULL AND COALESCE(admin, 0)=0").fetchone()[0]
+
+    def account_page(self, query, page):
+        # SQLite instr treats % and _ as literal characters in names and addresses.
+        where = """FROM users WHERE demo_until IS NULL AND COALESCE(admin,0)=0
+                   AND (instr(lower(email),lower(?)) OR instr(lower(name),lower(?)))"""
+        args = (query, query)
+        total = self.connection.execute("SELECT COUNT(*) " + where, args).fetchone()[0]
+        pages = max(1, (total + 9) // 10)
+        page = min(page, pages)
+        rows = self.connection.execute(
+            "SELECT id,name,email,is_active " + where + " ORDER BY id DESC LIMIT 10 OFFSET ?",
+            (*args, (page - 1) * 10))
+        users = [dict(row, is_active=bool(row["is_active"])) for row in rows]
+        return dict(users=users, page=page, total=total, pages=pages)
+
+    def change_account(self, actor, uid, email, task):
+        # Match both fields because SQLite can reuse a deleted row's id.
+        target = "id=? AND email=? AND id<>? AND demo_until IS NULL AND COALESCE(admin,0)=0"
+        args = (uid, email, actor)
+        db = self.connection
+        if task == "deleteAccount":
+            changed = db.execute("DELETE FROM users WHERE " + target, args).rowcount
+            event = "حذف حساب مستخدم"
+        elif task in ("disable", "enable"):
+            is_active = int(task == "enable")
+            changed = db.execute("UPDATE users SET is_active=? WHERE " + target + " AND is_active<>?",
+                                 (is_active, *args, is_active)).rowcount
+            if changed and not is_active:
+                db.execute("DELETE FROM sessions WHERE uid=?", (uid,))
+            event = "إعادة تفعيل حساب مستخدم" if is_active else "إيقاف حساب مستخدم"
+        else:
+            raise ValueError("اختر إجراء صالحا.")
+        if not changed:
+            raise ValueError("تغيّرت بيانات الحساب أو حالته. حدّث قائمة المستخدمين.")
+        self.record(event)
+        return "تم " + event + "."
 
     def record(self, event):
         self.connection.execute("INSERT INTO audit(action) VALUES(?)", (event,))
 
-    def recent_events(self):
-        return [dict(row) for row in self.connection.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 12")]
+    def activity_page(self, before=None):
+        # A new event cannot push an older event onto two pages.
+        query = "SELECT id, action, stamp FROM audit"
+        if before is not None:
+            query += " WHERE id < ?"
+        rows = self.connection.execute(query + " ORDER BY id DESC LIMIT 13",
+                                       (before,) if before is not None else ()).fetchall()
+        return dict(audit=[dict(row) for row in rows[:12]], hasMore=len(rows) > 12)
+
+    def table_counts(self):
+        # One SQLite snapshot. Only counts and the fixed table names leave this function.
+        counts = self.connection.execute("""
+            SELECT (SELECT COUNT(*) FROM users) AS users,
+                   (SELECT COUNT(*) FROM sessions) AS sessions,
+                   (SELECT COUNT(*) FROM plans) AS plans,
+                   (SELECT COUNT(*) FROM expenses) AS expenses,
+                   (SELECT COUNT(*) FROM ai_insights) AS ai_insights,
+                   (SELECT COUNT(*) FROM occasions) AS occasions,
+                   (SELECT COUNT(*) FROM offers) AS offers,
+                   (SELECT COUNT(*) FROM settings) AS settings,
+                   (SELECT COUNT(*) FROM audit) AS audit
+        """).fetchone()
+        return [{"name": name, "count": counts[name]} for name in counts.keys()]

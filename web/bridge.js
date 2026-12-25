@@ -36,7 +36,7 @@
         reader.onerror=()=>reject(new Error("تعذرت قراءة الملف."));
         reader.readAsDataURL(file);
       });
-      body={name:file.name,b64};
+      body={name:file.name,b64,mapping:body.get("mapping")||"{}"};
     }
     const result=await new Promise((resolve,reject)=>{
       const id=crypto.randomUUID();

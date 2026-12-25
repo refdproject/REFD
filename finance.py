@@ -1,5 +1,6 @@
 """Monthly budget, statement review and the participant's Arabic PDF."""
 import csv
+import re
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -87,69 +88,262 @@ class Expense:
         return cls(amount=value, date=spent, category=category, title=title or category, mood=mood or None)
 
 
-def statement(filename, data):
-    """Read in memory only. The user confirms extracted debits before storage."""
-    try:
-        if filename.lower().endswith(".xlsx"):
-            from openpyxl import load_workbook
-            with ZipFile(BytesIO(data)) as archive:
-                if sum(info.file_size for info in archive.infolist()) > 12_000_000:
-                    raise ValueError
-            book = load_workbook(BytesIO(data), read_only=True, data_only=True, keep_links=False)
-            try:
-                rows = list(book.active.iter_rows(max_row=502, max_col=24, values_only=True))
-            finally:
-                book.close()
-        elif filename.lower().endswith(".csv"):
-            sample = data.decode("utf-8-sig")
-            delimiter = ";" if sample.splitlines()[0].count(";") > sample.splitlines()[0].count(",") else ","
-            rows = list(csv.reader(StringIO(sample), delimiter=delimiter))
-        else:
-            raise ValueError
-        headers = [str(k or "").lower().strip() for k in rows[0]]
-    except Exception as error:
-        raise ValueError("تعذر فتح الكشف. اختر ملف Excel بصيغة XLSX أو CSV بترميز UTF-8.") from error
+# A bank's "Amount" may include both money received and money spent.
+# Suggest columns, then let the user confirm which side represents spending.
+_FIELDS = {
+    "date": ("date", "transaction date", "posting date", "value date", "التاريخ", "تاريخ العملية", "تاريخ الحركة", "تاريخ القيد", "تاريخ"),
+    "debit": ("debit", "debits", "withdrawals", "withdrawal", "debit amount", "money out", "مدين", "المدين", "المبلغ المدين", "مبلغ مدين", "السحب", "سحب", "مسحوبات", "المسحوبات"),
+    "credit": ("credit", "credits", "deposit", "deposits", "credit amount", "money in", "دائن", "الدائن", "مبلغ دائن", "المبلغ الدائن", "الإيداع", "إيداع", "ايداع", "الإيداعات"),
+    "balance": ("balance", "running balance", "available balance", "الرصيد", "رصيد", "الرصيد المتبقي"),
+    "amount": ("amount", "transaction amount", "المبلغ", "مبلغ", "مبلغ العملية", "قيمة العملية"),
+    "description": ("description", "details", "title", "narration", "transaction details", "الوصف", "البيان", "التفاصيل", "وصف العملية", "تفاصيل العملية"),
+    "category": ("category", "الفئة", "التصنيف"),
+    "type": ("type", "direction", "dr/cr", "debit/credit", "مدين/دائن", "نوع الحركة", "نوع القيد", "نوع العملية", "transaction type"),
+    "currency": ("currency", "العملة", "عملة")
+}
+_SAR = re.compile(r"(?i)\bSAR\b|ر\s*\.?\s*س\.?|ريال(?: سعودي)?|﷼|\u20c1")
+_FOREIGN = re.compile(r"(?i)\b(?:USD|GBP|EUR|AED|KWD|BHD|QAR|EGP)\b|[$€£]|دولار|دينار|درهم|جنيه|يورو|ريال قطري")
+_CREDIT = {"cr", "c", "دائن", "الدائن", "credit", "deposit", "إيداع", "ايداع", "وارد", "in"}
+_DEBIT = {"dr", "d", "مدين", "المدين", "debit", "withdrawal", "سحب", "خصم", "صادر", "out"}
 
-    def column(*names):
-        return next((headers.index(name) for name in names if name in headers), None)
 
-    when = column("date", "transaction date", "التاريخ", "تاريخ العملية")
-    cost = column("debit", "مدين", "المبلغ المدين", "amount", "المبلغ")
-    note = column("description", "title", "الوصف", "البيان")
-    kind = column("category", "الفئة", "التصنيف")
-    if when is None or cost is None:
-        raise ValueError("الكشف يحتاج عمود التاريخ وعمود المبلغ أو مدين. حمل النموذج للمثال.")
-    result = []
-    for index, row in enumerate(rows[1:], 2):
-        if not any(v is not None and str(v).strip() for v in row):
-            continue
-        if index > 501:
-            raise ValueError("الحد الأقصى 500 سطر لكل كشف.")
+def _text(value):
+    if value is None:
+        return ""
+    return re.sub(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]", "", str(value)).strip()
+
+
+def _key(value):
+    # Allow bilingual headings such as "مدين / Debit (SAR)".
+    name = _text(value).casefold().replace("\n", "/")
+    name = re.sub(r"[\s_]+", " ", re.sub(r"(?i)\bSAR\b|ر\.س", "", name)).strip(" ()")
+    name = re.sub(r"\s*/\s*", "/", name)
+    for part in [name, *re.split(r"[/\n]| - ", name)]:
+        for key, aliases in _FIELDS.items():
+            if part.strip() in aliases:
+                return key
+    return ""
+
+
+def _read_table(ext, data):
+    if ext == "pdf":
+        from statement_pdf import extract_pdf
+        return extract_pdf(data)
+    if ext == "csv":
         try:
-            value = row[cost]
-            if value in (None, "") or not amount(value):
+            source = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            source = data.decode("cp1256")
+        if "\x00" in source:
+            raise ValueError("احفظ ملف CSV بترميز UTF-8.")
+        sample = source.splitlines()[:30]
+        sep = max(",;\t", key=lambda c: sum(c in line for line in sample))
+        stream = csv.reader(StringIO(source), delimiter=sep, strict=True)
+        return _bounded_rows(stream)
+    if ext == "xls":
+        import xlrd
+        with xlrd.open_workbook(file_contents=data, on_demand=True) as book:
+            sh = book.sheet_by_index(0)
+            if sh.nrows > 1050 or sh.ncols > 60:
+                raise ValueError("اختر كشفا أقصر لا يتجاوز 1000 عملية و60 عمودا.")
+            return [[xlrd.xldate_as_datetime(c.value, book.datemode) if c.ctype == xlrd.XL_CELL_DATE
+                     else c.value for c in sh.row(i)] for i in range(sh.nrows)]
+    from openpyxl import load_workbook
+    with ZipFile(BytesIO(data)) as archive:
+        if sum(info.file_size for info in archive.infolist()) > 12_000_000:
+            raise ValueError("محتوى ملف Excel كبير. اختر فترة أقصر.")
+    book = load_workbook(BytesIO(data), read_only=True, data_only=True, keep_links=False)
+    try:
+        sh = book.worksheets[0]
+        if (sh.max_column or 0) > 60 or (sh.max_row or 0) > 1050:
+            raise ValueError("اختر كشفا أقصر لا يتجاوز 1000 عملية و60 عمودا.")
+        sh.reset_dimensions()
+        return _bounded_rows(sh.iter_rows(values_only=True))
+    finally:
+        book.close()
+
+
+def _bounded_rows(stream):
+    rows = []
+    for row in stream:
+        if len(rows) >= 1050 or len(row) > 60:
+            raise ValueError("اختر كشفا أقصر لا يتجاوز 1000 عملية و60 عمودا.")
+        rows.append(row)
+    return rows
+
+
+def _signed_amount(raw):
+    s = _SAR.sub("", _text(raw)).strip().replace("٫", ".").replace("٬", ",").replace("−", "-")
+    if s in ("", "-", "—"):
+        return 0
+    if s.startswith("(") and s.endswith(")"):
+        s = "-" + s[1:-1].strip()
+    elif s.endswith("-"):
+        s = "-" + s[:-1].strip()
+    if not re.fullmatch(r"[+-]?\s*(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?", s):
+        raise ValueError("راجع المبلغ وفواصل الآلاف والكسور. المثال الصحيح 1,250.50 ريال.")
+    value = amount(s.lstrip("+-").strip().replace(",", ""))
+    return -value if s.startswith("-") else value
+
+
+def _statement_date(raw, order, excel):
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    if excel and isinstance(raw, (float, int)) and 30000 < raw < 80000:
+        from openpyxl.utils.datetime import from_excel
+        return from_excel(raw).date()
+    s = _text(raw)
+    m = re.fullmatch(r"(\d{1,4})[/-](\d{1,2})[/-](\d{1,4})(?:[ T]\d\d?:\d\d(?::\d\d)?)?", s)
+    if m:
+        a, b, c = m.groups()
+        try:
+            if len(a) == 4:
+                return date(int(a), int(b), int(c))
+            if len(c) == 4:
+                return date(int(c), int(a), int(b)) if order == "mdy" else date(int(c), int(b), int(a))
+        except ValueError:
+            pass
+    raise ValueError("راجع التاريخ وترتيب اليوم والشهر. استخدم تاريخا ميلاديا مثل 2025-04-23.")
+
+
+def statement(filename, data, mapping=None):
+    """Inspect the file or preview expenses. Neither operation writes to SQLite."""
+    ext = filename.rsplit(".", 1)[-1].lower()
+    if ext not in ("xlsx", "xls", "csv", "pdf"):
+        raise ValueError("اختر كشفا بصيغة PDF أو Excel ‏(XLSX أو XLS) أو CSV.")
+    if not data or len(data) > 2_000_000:
+        raise ValueError("اختر ملفا غير فارغ لا يتجاوز 2 ميجابايت.")
+    if mapping is None:
+        mapping = {}
+    if not isinstance(mapping, dict):
+        raise ValueError("راجع اختيارات الأعمدة.")
+    try:
+        raw = _read_table(ext, data)
+    except ValueError as exc:
+        if str(exc) and "\u0600" <= str(exc)[0] <= "\u06ff":
+            raise
+        raise ValueError("تعذر قراءة الملف. تأكد من صيغته ومن أنه غير محمي بكلمة مرور.") from None
+    except Exception:
+        raise ValueError("تعذر قراءة الملف. تأكد من صيغته ومن أنه غير محمي بكلمة مرور.") from None
+    if len(raw) < 2:
+        raise ValueError("لم نجد جدولا فيه عناوين وعمليات. في Excel ضع الكشف في الورقة الأولى.")
+    def score(row):
+        keys = {_key(v) for v in row} - {""}
+        return len(keys) + 3 * ("date" in keys) + 3 * bool(keys & {"amount", "debit"})
+    start = max(range(min(50, len(raw)-1)), key=lambda i: score(raw[i]))
+    if mapping.get("header"):
+        number = str(mapping["header"])
+        if not number.isdecimal() or not 1 <= int(number) <= min(50, len(raw)-1):
+            raise ValueError("اختر رقم صف العناوين من أول 50 صفا في الملف.")
+        start = int(number)-1
+    headers = [_text(h)[:80] or f"عمود {n}" for n, h in enumerate(raw[start], 1)]
+    if len(headers) < 2:
+        raise ValueError("لم نجد عناوين الجدول. ضع عناوين الأعمدة في الصف الأول وافصل أعمدة CSV بفاصلة.")
+    keys = [_key(h) for h in headers]
+    def find(key):
+        return keys.index(key) if keys.count(key) == 1 else None
+    debit = find("debit")
+    cost = debit if debit is not None else find("amount")
+    rows = [(i, row) for i, row in enumerate(raw[start+1:], start+2) if any(_text(v) for v in row)]
+    if not rows or len(rows) > 1000:
+        raise ValueError("اختر كشفا فيه من عملية واحدة إلى 1000 عملية.")
+    def cell(row, idx):
+        return row[idx] if idx is not None and idx < len(row) else ""
+    def sample(row):
+        return [_text(cell(row, j))[:46] for j in range(len(headers))]
+    if not mapping.get("mode"):
+        return dict(headers=headers, header=start+1, samples=[sample(row) for _, row in rows[:2]],
+                    count=len(rows), source=ext, forbidden=[i for i,k in enumerate(keys) if k in ("credit","balance")],
+                    defaults=dict(date=find("date"), amount=cost, description=find("description"),
+                                  category=find("category"), direction=find("type"),
+                                  mode="debit" if debit is not None else ""))
+    def column(key, required=False):
+        idx = mapping.get(key)
+        if idx in (None, "") and not required:
+            return None
+        if not str(idx).isdecimal() or not 0 <= int(idx) < len(keys):
+            raise ValueError("اختر الأعمدة المطلوبة من القائمة.")
+        return int(idx)
+    mode = mapping["mode"]
+    when, cost = column("date", True), column("amount", True)
+    note, kind = column("description"), column("category")
+    direction = column("direction", True) if mode == "type" else None
+    currency = find("currency")
+    chosen = [c for c in (when, cost, note, kind, direction) if c is not None]
+    if len(set(chosen)) != len(chosen):
+        raise ValueError("اختر عمودا مختلفا لكل حقل.")
+    if mode not in ("negative", "positive", "debit", "type") or keys[cost] in ("credit", "balance", "currency", "date"):
+        raise ValueError("اختر مبلغ العملية أو عمود المدين. لا تستخدم الرصيد أو الدائن.")
+    if _FOREIGN.search(headers[cost]):
+        raise ValueError("اختر عمود المبالغ بالريال السعودي فقط.")
+    if ext == "pdf" and (cost != (debit if debit is not None else find("amount")) or when != find("date")):
+        raise ValueError("استخدم عمودي التاريخ ومبلغ العملية المستخرجين من ملف PDF.")
+    result = []
+    skipped = future = 0
+    sign = None
+    today = riyadh_today()
+    if keys.count("credit") > 1 or keys.count("currency") > 1:
+        raise ValueError("تكرر عمود الدائن أو العملة. اختر كشف حساب واحد بعملة واحدة.")
+    for index, row in rows:
+        try:
+            if len(row) > len(headers) and any(_text(v) for v in row[len(headers):]):
+                raise ValueError("عدد الخانات أكبر من عدد العناوين. راجع الفواصل.")
+            raw_date = cell(row, when)
+            if _text(raw_date).casefold() in {"closing balance", "opening balance", "total", "الإجمالي", "الرصيد الافتتاحي", "الرصيد الختامي"}:
+                skipped += 1
                 continue
-            stamp = row[when]
-            if isinstance(stamp, datetime):
-                stamp = stamp.date()
-            if isinstance(stamp, str) and "/" in stamp:
-                stamp = datetime.strptime(stamp.strip(), "%d/%m/%Y").date()
-            label = str(row[note] or "").strip() if note is not None and note < len(row) else ""
-            category = row[kind] if kind is not None and kind < len(row) else None
+            cur = _text(cell(row, currency))
+            if cur and _SAR.fullmatch(cur) is None:
+                raise ValueError("الكشف يحتوي على عملة أخرى. اختر عمليات بالريال السعودي فقط.")
+            value = _signed_amount(cell(row, cost))
+            if not value:
+                if not _text(cell(row, cost)) and not _text(cell(row, find("credit"))):
+                    raise ValueError("المبلغ فارغ. راجع عمود المصروفات.")
+                continue
+            # If the file explicitly marks a row as a credit, a sign choice cannot override it.
+            if mode != "type" and _text(cell(row, find("type"))).casefold() in _CREDIT:
+                if mode == "debit" or (mode == "positive") == (value > 0):
+                    raise ValueError("هذا المبلغ دائن. اختر طريقة «عمود آخر يحدد مدين أو دائن».")
+                continue
+            if mode == "debit":
+                if sign is not None and sign != (value > 0):
+                    raise ValueError("يوجد موجب وسالب في العمود. حدّد إشارة المصروف أو اختر عمود نوع العملية.")
+                sign = value > 0
+            if mode == "type":
+                side = _text(cell(row, direction)).casefold()
+                if side not in (_CREDIT | _DEBIT):
+                    raise ValueError("لم نعرف اتجاه العملية. اختر عمود مدين ودائن أو حدّد إشارة المصروف.")
+                if side in _CREDIT:
+                    continue
+            if (mode == "negative" and value > 0) or (mode == "positive" and value < 0):
+                continue
+            if keys[cost] == "debit" and _signed_amount(cell(row, find("credit"))):
+                raise ValueError("وجدنا مبلغا في المدين والدائن معا. راجع العملية.")
+            stamp = _statement_date(raw_date, mapping.get("order"), ext in ("xls", "xlsx"))
+            if stamp > today:
+                future += 1
+                continue
+            label = " ".join(_text(cell(row, note)).split())[:60]
+            category = _text(cell(row, kind))
             if category not in CATEGORIES:
                 keywords = {"طعام": ("مطعم", "بقالة", "مقهى", "قهوة", "cafe", "food"),
                             "نقل": ("وقود", "أوبر", "بنزين", "uber", "taxi"),
                             "صحة": ("صيدلية", "مستشفى", "pharmacy"), "تعليم": ("مدرسة", "كتب"),
                             "تسوق": ("متجر", "ملابس", "store"), "فواتير": ("فاتورة", "كهرباء")}
                 category = next((k for k, words in keywords.items() if any(w in label.lower() for w in words)), "أخرى")
-            item = asdict(Expense.from_input(dict(amount=value, category=category, date=stamp, title=label), False))
-            item["amount"] = f"{item['amount'] / 100:.2f}"
+            item = asdict(Expense.from_input(dict(amount=Decimal(abs(value))/100, category=category, date=stamp, title=label), False))
+            item["amount"] = f"{abs(value)//100}.{abs(value)%100:02d}"
             result.append(item)
-        except (ValueError, IndexError) as error:
-            raise ValueError(f"راجع السطر {index}. استخدم مبالغ المصروفات الموجبة وتاريخا صحيحا.") from error
+        except ValueError as error:
+            ref = f"العملية {index-1}" if ext == "pdf" else f"السطر {index}"
+            raise ValueError(f"{ref} — {error}") from None
+    if not result and future:
+        raise ValueError("تواريخ المصروفات في المستقبل. راجع ترتيب الشهر واليوم.")
     if not result:
-        raise ValueError("لم نجد مصروفات في الكشف.")
-    return result
+        raise ValueError("ما وجدنا مصروفات بهذه الاختيارات. راجع عمود المبلغ وطريقة تمييز المصروف.")
+    return dict(rows=result, excluded=len(rows)-len(result), summaries=skipped, future=future)
 
 
 def money(halalas):

@@ -3,9 +3,11 @@ import argparse
 import asyncio
 import base64
 from dataclasses import asdict
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import time
@@ -148,8 +150,10 @@ def dashboard(db, user, month):
                 profile=profile, answers=analysis.get("answers"), month=month, today=riyadh_today().isoformat(),
                 catalog=offers, threshold=threshold, choices=CATEGORIES)
     if user["admin"]:
-        data["audit"] = db.recent_events()
+        data.update(db.activity_page())
         data["accounts"] = db.count_accounts()
+        data["tables"] = db.table_counts()
+        data["checkedAt"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     if not profile:
         return data
     plan = db.plan_for(uid, month)
@@ -198,6 +202,7 @@ async def refresh_advice(db, token, month, preview_key=None):
         return "تغيرت بياناتك أثناء الطلب. حدث التوصيات من جديد."
     analysis.setdefault("monthly", {})[month] = {"key": key, "recommendations": advice}
     db.update_insights(user["id"], analysis)
+    db.record("تحديث توصيات الشهر")
     return "تم تحديث التوصيات بناء على ميزانية الشهر."
 
 
@@ -211,8 +216,8 @@ def store_profile(db, uid, data, month, analysis):
 
 def save_expenses(db, uid, data, tracking):
     rows = data["rows"]
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 500:
-        raise ValueError("حدد من عملية إلى 500 عملية.")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 1000:
+        raise ValueError("حدد من عملية إلى 1000 عملية.")
     added = 0
     occurrences = {}
     for row in rows:
@@ -224,34 +229,65 @@ def save_expenses(db, uid, data, tracking):
         else:
             reference = "manual:" + clean(row["reference"], 80)
         added += db.add_expense(uid, item, reference)
-    db.record("استيراد كشف" if data.get("imported") else "إضافة مصروف")
+    if added:
+        db.record("استيراد كشف" if data.get("imported") else "إضافة مصروف")
     if added == len(rows):
         return "تم حفظ المصروف" if added == 1 else f"تم حفظ العمليات المحددة ({added})"
     return f"تم حفظ {added} من أصل {len(rows)} وتجاهل العمليات المكررة"
 
 
+def record_id(value):
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", str(value)) or int(value) > 2**63 - 1:
+        raise ValueError("حدّث الصفحة وحاول مرة أخرى.")
+    return int(value)
+
+
+def percentage(value):
+    raw = str(value).strip()
+    if not raw.isdecimal() or len(raw) > 3 or not 1 <= int(raw) <= 100:
+        raise ValueError("أدخل نسبة مئوية بعدد صحيح من 1 إلى 100.")
+    return int(raw)
+
+
 def admin_change(db, data):
     if data["task"] == "threshold":
-        value = int(data["threshold"])
-        if not 1 <= value <= 100:
-            raise ValueError("حدد نسبة من 1 إلى 100.")
+        value = percentage(data["threshold"])
+        previous = db.threshold()
+        if value == previous:
+            return f"حد التنبيه مضبوط على {value}٪ بالفعل."
         db.set_threshold(value)
+        db.record(f"تغيير حد التنبيه من {previous}٪ إلى {value}٪")
+        return f"تم ضبط حد التنبيه على {value}٪."
     elif data["task"] == "remove":
-        db.remove_offer(int(data["id"]))
+        title = db.remove_offer(record_id(data["id"]))
+        event = f"حذف عرض «{title}»"
     elif data["task"] == "offer":
+        offer_id = record_id(data["id"]) if "id" in data else None
         start, end = day(data["start"]), day(data["end"])
-        discount = int(data["discount"])
+        if start > end:
+            raise ValueError("تاريخ نهاية العرض يسبق تاريخ بدايته.")
+        discount = percentage(data["discount"])
         code = clean(data["code"], 30)
-        if start > end or not 1 <= discount <= 100 or not re.fullmatch("[a-zA-Z0-9_-]+", code):
-            raise ValueError("راجع تاريخ العرض ونسبة الخصم ورمز العرض.")
-        db.save_offer(clean(data["occasion"]), start, end, clean(data["title"]), code,
-                      amount(data["price"]), discount)
+        if not re.fullmatch("[a-zA-Z0-9_-]+", code):
+            raise ValueError("استخدم حروفًا إنجليزية أو أرقامًا أو شرطة (-) أو شرطة سفلية (_) لرمز الخصم.")
+        price = amount(data["price"])
+        if not price:
+            raise ValueError("أدخل سعرًا أكبر من صفر.")
+        title = clean(data["title"])
+        db.save_offer(clean(data["occasion"]), start, end, title, code, price, discount, offer_id)
+        event = f"تعديل عرض «{title}»" if offer_id else f"إضافة عرض «{title}»"
     else:
         raise ValueError("اختر إجراء صالحا.")
-    db.record("تحديث إعدادات الإدارة")
+    db.record(event)
+    return f"تم {event}."
 
 
 class API(web.RequestHandler):
+    def local_accounts(self):
+        # Direct loopback server only. Local Streamlit tests can opt in on the server.
+        return (self.request.remote_ip in ("127.0.0.1", "::1") and
+                (self.settings.get("local_accounts", False) or os.environ.get("REFD_LOCAL_ACCOUNTS") == "1"))
+
     def set_default_headers(self):
         self.set_header("Cache-Control", "no-store")
         self.set_header("X-Content-Type-Options", "nosniff")
@@ -281,6 +317,8 @@ class API(web.RequestHandler):
                 return self.finish(monthly_pdf(data))
             if action != "state":
                 raise web.HTTPError(404)
+            if user["admin"]:
+                data["localAccounts"] = self.local_accounts()
             self.finish(data)
 
     async def sign_in(self, db, action, data):
@@ -307,6 +345,7 @@ class API(web.RequestHandler):
             user = db.user_by_email(email)
             salt = user["salt"] if user else secrets.token_bytes(16)
             verifier = await asyncio.to_thread(password_hash, password, salt)
+        db.begin_write()
         db.expire_sessions(now)
         if action == "adminlogin":
             uid = db.discussion_admin()
@@ -314,13 +353,19 @@ class API(web.RequestHandler):
             uid = db.create_demo(analysis, now + 43200)
         elif action == "register":
             uid = db.register(email, name, salt, verifier)
-        elif user and hmac.compare_digest(user["verifier"], verifier):
-            uid = user["id"]
         else:
-            raise ValueError("البريد أو كلمة المرور غير صحيحة.")
+            # A suspension or account replacement may have happened during password checking.
+            current = db.user_by_email(email)
+            if (not user or not current or current["id"] != user["id"] or current["salt"] != salt
+                    or not hmac.compare_digest(current["verifier"], verifier)):
+                raise ValueError("البريد أو كلمة المرور غير صحيحة.")
+            if not current["is_active"]:
+                raise ValueError("الحساب موقوف. تواصل مع إدارة رفد لإعادة تفعيله.")
+            uid = current["id"]
         token = secrets.token_urlsafe(32)
         db.start_session(uid, digest(self.get_cookie("refd_session", "")), digest(token), now + lifetime)
-        db.record({"demo": "دخول تجريبي", "adminlogin": "دخول الإدارة"}.get(action, "دخول مستخدم"))
+        db.record({"demo": "دخول تجريبي", "adminlogin": "دخول الإدارة",
+                   "register": "إنشاء حساب جديد"}.get(action, "دخول مستخدم"))
         db.commit()
         self.set_cookie("refd_session", token, httponly=True, samesite="Strict", max_age=lifetime,
                         secure=self.request.protocol == "https")
@@ -337,6 +382,9 @@ class API(web.RequestHandler):
                     await self.sign_in(db, action, data)
                     return self.finish({"ok": True})
                 token = self.get_cookie("refd_session", "")
+                if action in ("admin", "expenses", "mood", "remove", "logout"):
+                    # Verify the session and permission inside the same transaction as the write.
+                    db.begin_write()
                 user = db.session_user(digest(token))
                 if not user:
                     raise web.HTTPError(401)
@@ -347,6 +395,7 @@ class API(web.RequestHandler):
                 message = ""
                 if action == "logout":
                     db.end_session(digest(token), user)
+                    db.record("تسجيل الخروج")
                     self.clear_cookie("refd_session")
                 elif action == "profile":
                     analysis = None
@@ -369,16 +418,33 @@ class API(web.RequestHandler):
                 elif action == "recommend" and profile.get("tracking") and data.get("shareBudget") is True:
                     message = await refresh_advice(db, token, month_of(data["month"]), data.get("previewKey") or "")
                 elif action == "admin" and user["admin"]:
-                    admin_change(db, data)
+                    if data["task"] == "activity":
+                        before = record_id(data["before"]) if "before" in data else None
+                        return self.finish(db.activity_page(before))
+                    if data["task"] in ("accounts", "disable", "enable", "deleteAccount"):
+                        if not self.local_accounts():
+                            raise web.HTTPError(403)
+                        if data["task"] == "accounts":
+                            query = data.get("q", "")
+                            if not isinstance(query, str) or len(query) > 160:
+                                raise ValueError("أدخل اسم المستخدم أو بريده الإلكتروني.")
+                            return self.finish(db.account_page(query.strip(), record_id(data.get("page", 1))))
+                        if data.get("confirmed") is not True or not isinstance(data.get("email"), str):
+                            raise ValueError("تحقق من البريد الإلكتروني وأكّد الإجراء.")
+                        message = db.change_account(uid, record_id(data["id"]), data["email"], data["task"])
+                    else:
+                        message = admin_change(db, data)
                 elif action == "preview" and profile:
                     upload = self.request.files["file"][0]
-                    rows = await asyncio.to_thread(statement, upload.filename, upload.body)
-                    return self.finish(dict(rows=rows))
+                    mapping = json.loads(self.get_body_argument("mapping", "{}"))
+                    preview = await asyncio.to_thread(statement, upload.filename, upload.body, mapping)
+                    return self.finish(preview)
                 elif action == "expenses" and profile:
                     message = save_expenses(db, uid, data, profile["tracking"])
                 elif action == "mood" and profile.get("tracking"):
                     if data["mood"] not in (*MOODS, None) or not db.set_mood(uid, int(data["id"]), data["mood"]):
                         raise ValueError("راجع العملية والشعور المحدد.")
+                    db.record("تعديل الشعور المرتبط بمصروف" if data["mood"] else "إزالة الشعور المرتبط بمصروف")
                     message = "تم تحديث الشعور" if data["mood"] else "تم مسح الشعور"
                 elif action == "remove" and profile:
                     db.remove_expense(uid, int(data["id"]))
@@ -407,7 +473,7 @@ async def serve(port):
         (r"/(?:web/)?(ui\.js|password-checks\.json|zxcvbn\.js|bridge\.js|style\.css|icons\.svg)", web.StaticFileHandler, {"path": str(ROOT / "web")}),
         (r"/(refd-mark\.png)", web.StaticFileHandler, {"path": str(ROOT)}),
         (r"/(NotoSansArabic\.ttf)", web.StaticFileHandler, {"path": str(ROOT / "fonts")}),
-    ])
+    ], local_accounts=True)
     HTTPServer(app, max_body_size=2_200_000).listen(port, address="127.0.0.1")
     print(f"REFD  http://127.0.0.1:{port}", flush=True)
     await asyncio.Event().wait()

@@ -52,7 +52,7 @@ def service(api_revision):
     port = sockets[0].getsockname()[1]
 
     async def listen():
-        server = HTTPServer(web.Application([(r"/api/([a-z]+)", mobile.API)]), max_body_size=2_200_000)
+        server = HTTPServer(web.Application([(r"/api/([a-z]+)", mobile.API)], local_accounts=True), max_body_size=2_200_000)
         server.add_sockets(sockets)
         await asyncio.Event().wait()
 
@@ -83,7 +83,8 @@ def handle(command):
         if len(data["b64"]) > 2_700_000:
             raise ValueError()
         upload = (data["name"], b64decode(data["b64"], validate=True))
-        response = client.post(base + route, files={"file": upload}, timeout=20)
+        response = client.post(base + route, files={"file": upload},
+                               data={"mapping": data.get("mapping", "{}")}, timeout=40)
     elif route in ("adminlogin", "login", "register", "demo", "logout", "profile", "recommend", "expenses", "remove", "admin", "mood"):
         response = client.post(base + route, json=data, timeout=40)
     else:

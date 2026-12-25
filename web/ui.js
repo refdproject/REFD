@@ -87,7 +87,7 @@ function inputValue(el,display=false){
   let value=people?(/^\d{1,2}$/.test(raw)?Number(raw):null):(!raw&&!el.required?0:halalas(raw));
   let message="";
   if(value===null)message=people?"أدخل عددا صحيحا من 0 إلى 99.":!raw?"أدخل المبلغ بالريال.":"أدخل مبلغا مثل 3500 أو 3500.50 دون إشارة سالبة.";
-  if(el.name==="amount"&&value===0){message="أدخل مبلغا أكبر من صفر.";value=null;}
+  if((el.name==="amount"||el.name==="price")&&value===0){message="أدخل مبلغا أكبر من صفر.";value=null;}
   el.setCustomValidity(message);
   const notice=document.getElementById("err-"+el.name);
   if(notice && (display||!notice.hidden||!message)){
@@ -260,6 +260,7 @@ async function refreshPassword(form) {
 
 
 function adminSignIn(){
+  clearAccounts();
   app.scrollTop=0;
   app.innerHTML='<main class="admin-entry"><section class="box admin-box">'+brand()+
     '<h1>دخول الإدارة</h1><form id="adminlogin">'+
@@ -408,8 +409,8 @@ function header(){
 function render(){
   if(data.adminPortal){
     if(!data.admin)return adminSignIn();
-    app.innerHTML='<main class="setup admin-console"><div class="row">'+brand()+
-      button("تسجيل الخروج","logout","LogOut","outline")+'</div><h1>لوحة الإدارة</h1>'+adminPage()+'</main>';
+    app.innerHTML=adminShell();
+    if(adminTab==="settings")readAccounts();
     return;
   }
   if(data.signedIn===false){signIn();return;}
@@ -423,12 +424,16 @@ function render(){
     <div class="identity"><span class="avatar">${esc(data.name[0])}</span><div><strong>${esc(data.name)}</strong><small>${data.demo?"حساب تجريبي":"حساب شخصي"}</small></div><button data-do="logout" aria-label="تسجيل الخروج">${icon("LogOut",19)}</button></div></aside>
     <div class="stage"><div class="mobiletop">${brand()}<div class="row">${data.demo?'<small>حساب تجريبي</small>':""}<button data-do="nav:settings" aria-label="الملف الشخصي" class="avatar">${esc(data.name[0])}</button></div></div>
     ${header()}${data.alert&&["home","expenses"].includes(page)?`<div class="warning">${icon("BellRing",19)}${data.alert}</div>`:""}${body[page]()}</div></div>`;
+  if(page==="admin"&&adminTab==="settings")readAccounts();
   estimate();
 }
 async function refresh(){
   data=await request("state?month="+encodeURIComponent(month));
+  if(!window.refdBridge&&new URLSearchParams(location.search).get("view")==="admin")data.adminPortal=true;
   month=data.month||"";
   if(!data.admin&&page==="admin")page="home";
+  adminUnavailable=false;
+  if(!data.admin){adminTab="overview";offerScope="all";offerQuery="";}
   render();
 }
 function lineChart(){
@@ -525,27 +530,121 @@ function addExpense(){
       ${emotions.map((m,i)=>`<label><input type="radio" name="mood" value="${m}"><span>${icon(moodIcons[i],19)} ${m}</span></label>`).join("")}</div></div>`:""}
     ${submit("حفظ المصروف","Check")}</form>`);
 }
-function sampleStatement(){
-  return "\uFEFFالتاريخ,المبلغ,الوصف,الفئة\r\n"+[
-    "35,مقهى الحي,طعام","72.50,تعبئة وقود,نقل","48,صيدلية,صحة","85,متجر كتب,تعليم","40,تذكرة سينما,ترفيه"
-  ].map(line=>data.today+","+line).join("\r\n");
+let statementFile, statementInfo, statementChoice;
+function forgetStatement(){
+  statementFile=statementInfo=statementChoice=null;
+  importRows=[];
 }
+modal.addEventListener("close",()=>{if(!modal.open)forgetStatement();});
 function upload(){
-  const sample=encodeURIComponent(sampleStatement());
-  openModal("استيراد كشف حساب",`<form class="stack" id="upload">
-    <p>اختر كشف المصروفات بصيغة CSV أو XLSX. استخدم عمود مدين أو مبالغ موجبة للمصروفات فقط.</p>
-    <a class="link" href="data:text/csv;charset=utf-8,${sample}" download="REFD-sample.csv">${icon("Download",18)} تحميل نموذج الكشف</a>
-    ${data.demo?button("جرب كشفا من 5 عمليات","sample","FileText","outline"):""}
-    <label class="field">ملف الكشف<input name="file" type="file" accept=".csv,.xlsx" required></label>
-    <p class="hint">حتى 500 عملية و2 ميجابايت. راجع العمليات قبل الحفظ واستبعد أي بند محسوب في الالتزامات.</p>
-    ${submit("مراجعة العمليات")}</form>`);
+  forgetStatement();
+  const template=encodeURIComponent("\uFEFFالتاريخ,الوصف,مدين,دائن,الفئة\r\n");
+  openModal("استيراد كشف حساب",`<form class="stack statement" id="upload">
+    <p>نزّل كشف الحساب من تطبيق البنك للفترة المطلوبة، ثم اختر الملف هنا. رفد لا يتصل بحسابك البنكي.</p>
+    <label class="field">كشف بالريال السعودي<input name="file" type="file" accept=".pdf,.csv,.xlsx,.xls" required></label>
+    <div class="stmt-help">
+      <p><b>PDF</b> نقرأ جدول العمليات إذا أمكن تحديد النص. الصور والملفات المقفلة غير مدعومة.</p>
+      <p><b>Excel أو CSV</b> اختر أعمدة التاريخ والمبلغ والوصف بنفسك. نقرأ الورقة الأولى في Excel.</p>
+      <a class="link" href="data:text/csv;charset=utf-8,${template}" download="REFD-template.csv">${icon("Download",17)} تنزيل قالب CSV فارغ</a>
+    </div>
+    <label class="checkrow"><input type="checkbox" required name="sarOnly">المبالغ في الكشف بالريال السعودي.</label>
+    <p class="hint">حتى 2 ميجابايت و1000 عملية و50 صفحة PDF. يُرسل الكشف إلى خادم رفد لقراءته. لا نحفظ الملف، وتختار المصروفات قبل إضافتها.</p>
+    ${submit("قراءة الكشف","FileText")}</form>`);
 }
-function preview(rows){
+function mapStatement(){
+  const {source,header,headers,forbidden,samples,count}=statementInfo;
+  const pdf=source==="pdf", v=statementChoice;
+  const col=(name,label,required=false)=>`<label class="field">${label}
+    <select name="${name}" ${required?"required":""}>
+      <option value="">${required?"اختر العمود":"بدون"}</option>
+      ${headers.map((h,i)=>`<option value="${i}" ${String(v[name])===String(i)?"selected":""} ${name==="amount"&&forbidden.includes(i)?"disabled":""}>${i+1} · ${esc(h)}</option>`).join("")}
+    </select><small data-sample="${name}"></small></label>`;
+  const mode=(key,label)=>`<option value="${key}" ${v.mode===key?"selected":""}>${label}</option>`;
+  openModal("كيف يظهر المصروف في كشفك؟",`<form id="mapStatement" class="stack statement">
+    <div class="stmt-file"><bdi>${esc(statementFile.name)}</bdi>${button("تغيير الملف","upload",null,"link")}</div>
+    ${pdf?`<p class="hint">استخرجنا ${count} حركة. قارن الأمثلة بالكشف قبل المتابعة.</p>`:`<div class="stmt-header"><label>صف عناوين الأعمدة <input aria-label="رقم صف العناوين" type="number" name="header" min="1" max="50" value="${header}" required></label>
+       <button type="button" data-do="readHeader" class="link">قراءة هذا الصف</button></div>`}
+    <div class="grid2">${col("date","تاريخ العملية",true)}${col("amount","مبلغ العملية",true)}</div>
+    <label class="field">كيف تميّز المبالغ الخارجة؟
+      <select name="mode" required>
+        <option value="">اختر حسب كشفك</option>
+        ${mode("debit","عمود مستقل للمدين أو السحب فقط")}
+        ${mode("negative","المصروف بالسالب مثل ‎−50، والإيداع بالموجب")}
+        ${mode("positive","المصروف بالموجب مثل ‎+50، والإيداع بالسالب")}
+        ${mode("type","عمود آخر يحدد مدين أو دائن")}
+      </select></label>
+    <div id="stmtDirection">${col("direction","عمود مدين أو دائن",true)}</div>
+    <div class="grid2">${col("description","وصف العملية") }${pdf?"":col("category","الفئة إن وجدت")}
+    <label class="field" id="stmtOrder">ترتيب التاريخ<select name="order">
+      <option value="dmy">اليوم ثم الشهر ثم السنة</option>
+      <option value="mdy" ${v.order==="mdy"?"selected":""}>الشهر ثم اليوم ثم السنة</option>
+    </select></label></div>
+    <p class="hint" id="stmtHint"></p>
+    ${submit("عرض المصروفات")}</form>`);
+  updateMapping();
+}
+function updateMapping(){
+  const form=document.getElementById("mapStatement"), f=form.elements, info=statementInfo;
+  const typed=f.mode.value==="type";
+  form.querySelector("#stmtDirection").hidden=!typed;
+  f.direction.disabled=!typed;
+  form.querySelectorAll("[data-sample]").forEach(el=>{
+    const index=f[el.dataset.sample].value, values=info.samples.map(row=>row[index]).filter(Boolean);
+    el.textContent=values.length?"من كشفك  "+values.join("  ·  "):"";
+  });
+  const first=info.samples[0][f.date.value]||"";
+  form.querySelector("#stmtOrder").hidden=/^\d{4}[-/]/.test(digits(first));
+  form.querySelector("#stmtHint").textContent=f.mode.value==="debit"?
+    "تأكد أن هذا العمود لا يشمل الإيداعات. نأخذ قيمة كل مبلغ فيه حتى لو كُتب بالسالب.":
+    "لا تختَر الرصيد. إذا كان المبلغ يشمل السحب والإيداع، حدّد إشارة المصروف أو عمود مدين ودائن.";
+}
+async function readStatement(form, mapping={}){
+  const file=statementFile, body=new FormData();
+  body.append("file",file);
+  body.append("mapping",JSON.stringify(mapping));
+  const result=await request("preview",body);
+  if(!form.isConnected || !modal.open || file!==statementFile)return;
+  if(result.rows)return preview(result);
+  statementInfo=result;
+  statementChoice=result.defaults;
+  mapStatement();
+}
+function preview({rows,excluded,future=0,summaries=0}){
   importRows=rows;
-  openModal("مراجعة الكشف",`<form id="confirm" class="stack"><p class="hint">أزل علامة الاختيار عن أي عملية لا تريد إضافتها. يمكنك تغيير الفئة قبل الحفظ.</p>
-    <div>${rows.map((item,i)=>`<div class="importrow"><label class="checkrow"><input name="keep${i}" type="checkbox" checked><span>${esc(item.title)} <small>${item.date}</small></span><strong>${sar(Math.round(+item.amount*100))}</strong></label>
-    <select name="cat${i}" aria-label="فئة العملية ${i+1}">${options(data.choices,item.category)}</select></div>`).join("")}</div>${submit("حفظ العمليات المختارة","Check")}</form>`);
+  openModal("راجع المصروفات",`<form id="confirm" class="stack statement">
+    <div class="stmt-file"><strong>${rows.length} مصروف</strong>${button("مراجعة الأعمدة","remap",null,"link")}</div>
+    ${excluded?`<p class="hint">استبعدنا ${excluded-future-summaries} من الإيداعات أو القيم الصفرية${summaries?` و${summaries} من صفوف الإجمالي أو الرصيد`:""}.${future?` لم نضف ${future} بتاريخ مستقبلي. راجع ترتيب التاريخ.`:""}</p>`:""}
+    <p>حدّد ما صرفته فقط. استبعد التحويلات بين حساباتك وأي مبلغ حسبته ضمن التزامات الشهر.</p>
+    <div class="stmt-file"><label class="checkrow"><input type="checkbox" id="stmtAll">تحديد الكل</label>
+      <strong aria-live="polite" id="stmtTotal"></strong></div>
+    <div class="stmt-list">${rows.map((item,i)=>`<div class="importrow">
+      <label class="checkrow"><input name="keep${i}" type="checkbox"><span><bdi>${esc(item.title)}</bdi><small>${esc(item.date)}</small></span><strong>${sar(halalas(item.amount))}</strong></label>
+      <select name="cat${i}" aria-label="فئة العملية ${i+1}">${options(data.choices,item.category)}</select>
+    </div>`).join("")}</div>
+    <p class="hint">يمكنك تعديل الفئة. إذا استوردت نفس الكشف مرة أخرى يتجاهل رفد العمليات المطابقة.</p>
+    ${submit("إضافة المصروفات المحددة","Check")}</form>`);
+  updateTotal();
 }
+function updateTotal(){
+  const form=document.getElementById("confirm");
+  let n=0,total=0;
+  for(const field of form.querySelectorAll("input[name^=keep]:checked")){
+    n++;total+=halalas(importRows[Number(field.name.slice(4))].amount);
+  }
+  const all=form.querySelector("#stmtAll");
+  all.checked=n===importRows.length;
+  all.indeterminate=n>0&&!all.checked;
+  form.querySelector("#stmtTotal").textContent=`المحدد ${n} من ${importRows.length}  ·  ${amount(total)} ر.س`;
+  form.querySelector("button[type=submit]").disabled=!n;
+}
+modal.addEventListener("change",e=>{
+  if(e.target.closest("#mapStatement"))updateMapping();
+  if(e.target.closest("#confirm")){
+    if(e.target.id==="stmtAll")modal.querySelectorAll("input[name^=keep]").forEach(el=>el.checked=e.target.checked);
+    updateTotal();
+  }
+});
+
 function confirmAdvice(){
   const top=Object.keys(data.categories)[0];
   const rows=[["الدخل",data.plan.salary],["الالتزامات",data.fixed],["المصروفات",data.spent],["المتبقي",data.left]];
@@ -583,7 +682,7 @@ function offersPage(){
   return `<section class="box"><div class="row"><h2>عروض المناسبات</h2></div>
     <p class="hint">نعرض ما يناسب المبلغ الذي تحدده ضمن المتبقي من ميزانيتك الحالية. الأسعار بالريال بعد الخصم.</p>
     <div class="grid2">${numeric("ميزانية الشراء","limit",Math.max(0,data.left)/100)}
-    <label class="field">الفترة<select id="scope"><option value="active">العروض السارية اليوم</option><option value="future">المناسبات القادمة</option><option value="examples">كل الأمثلة بما فيها المنتهية</option></select></label></div>
+    <label class="field">الفترة<select id="scope"><option value="active">العروض المتاحة اليوم</option><option value="future">المناسبات القادمة</option><option value="examples">كل الأمثلة بما فيها المنتهية</option></select></label></div>
     <div id="deals">${offerCards(active,Math.max(0,data.left))}</div></section>`;
 }
 function offerCards(offers,limit){
@@ -606,18 +705,283 @@ function settingsPage(){
     :"تبقى تعديلاتك المحفوظة عند تحديث هذا التبويب. تنتهي التجربة عند تسجيل الخروج أو بعد 12 ساعة من بدئها.";
   return `<div class="settings"><div class="box userbox"><div class="row"><strong>${esc(data.name)}</strong>${button("تسجيل الخروج","logout","LogOut","outline")}</div>${note?`<p class="hint">${note}</p>`:""}</div>${profileForm()}</div>`;
 }
+// Admin pages share the site's signed-in session. Only the current view and filters live here.
+const adminTabs = {
+  overview:["نظرة عامة","House"], catalog:["إدارة العروض","TicketPercent"],
+  settings:["الإعدادات","Settings"], history:["سجل الأنشطة","Clock3"]
+};
+let adminTab="overview", offerQuery="", offerScope="all", adminUnavailable=false;
+const adminDate=(value,options)=>new Date(value).toLocaleString("ar-EG-u-nu-latn",{
+  timeZone:"Asia/Riyadh", ...options
+});
+const adminTime=value=>adminDate(value,{hour:"numeric",minute:"2-digit"});
+function adminDay(value){
+  return adminDate(value+"T12:00:00Z",{day:"numeric",month:"short",year:"numeric"});
+}
+function adminSide(){
+  return Object.entries(adminTabs).map(([id,[text,sym]])=>
+    `<button class="navitem ${adminTab===id?"current":""}" data-do="manage:${id}"
+      ${adminTab===id?'aria-current="page"':""}>${icon(sym,20)}<span>${text}</span></button>`).join("");
+}
+function adminShell(){
+  return `<div class="ad-shell"><div class="ad-side">
+      <div class="ad-brand">${brand()}<span>لوحة الإدارة</span></div>
+      <nav aria-label="أقسام الإدارة">${adminSide()}</nav>
+      <div class="ad-foot">${button("تسجيل الخروج","logout","LogOut","outline")}</div>
+    </div><div class="ad-main">${adminPage()}</div></div>`;
+}
 function adminPage(){
-  return `<div class="stack"><section class="box"><h2>حالة النظام</h2>
-    <p>الخدمة متصلة · ${data.accounts} حساب مسجل</p>
-    <form id="threshold">${field("تنبيه استهلاك المتاح بعد الالتزامات (%)","threshold","number",data.threshold,"min=1 max=100 required")}${submit("حفظ الحد")}</form></section>
-    <section class="box"><h2>العروض والرموز</h2>
-    ${data.catalog.map(o=>`<div class="row detail"><span>${esc(o.title)} · ${esc(o.code)}</span>${button("حذف","removeOffer:"+o.id,"Trash2","textbtn")}</div>`).join("")}
-    <form id="offer"><h3>إضافة عرض أو تحديثه بالرمز نفسه</h3><div class="grid2">
-    ${field("المناسبة","occasion","text","","required")}${field("المنتج","title","text","","required")}
-    ${numeric("السعر","price")}${field("نسبة الخصم","discount","number","","min=1 max=100 required")}
-    ${field("بداية العرض","start","date",data.today,"required")}${field("نهاية العرض","end","date",data.today,"required")}
-    ${field("الرمز","code","text","","required")}</div>${submit("حفظ العرض")}</form></section>
-    <section class="box"><h2>آخر الأنشطة</h2>${data.audit.map(r=>`<div class="row detail"><span>${esc(r.action)}</span><small dir="ltr">${r.stamp} UTC</small></div>`).join("")}</section></div>`;
+  const view={overview:adminOverview,catalog:adminCatalog,settings:adminSettings,history:()=>activityList(false)};
+  const day=adminDate(data.today+"T12:00:00Z",{weekday:"long",day:"numeric",month:"long",year:"numeric"});
+  return `<section class="ad-body">
+    ${!data.adminPortal?`<div class="ad-inline">${adminSide()}</div>`:""}
+    <div class="ad-header"><div><h1>${adminTabs[adminTab][0]}</h1>
+      <div class="ad-date">${icon("CalendarDays",16)}${day}</div></div>
+      ${["overview","catalog"].includes(adminTab)?button("إضافة عرض","newOffer","Plus"):adminTab==="history"?button("تحديث السجل","adminRefresh","Clock3","outline"):""}
+    </div>${view[adminTab]()}</section>`;
+}
+function adminOverview(){
+  const live=data.catalog.filter(o=>o.active).length;
+  return `<div class="ad-stats">
+    <button class="ad-stat ad-feature" data-do="manage:catalog">
+      <span>${icon("TicketPercent")}العروض المتاحة اليوم</span>
+      <b>${live}</b><small>كل العروض (${data.catalog.length}) ${icon("ChevronLeft",15)}</small>
+    </button>
+    <div class="ad-stat"><span>${icon("UserRound")}عدد المستخدمين</span>
+      <b>${Number.isInteger(data.accounts)&&!adminUnavailable?data.accounts:"العدد غير متاح"}</b>
+      <small>بدون حسابات الإدارة والتجربة</small></div>
+  </div>
+  <div class="ad-layout"><div class="ad-panel ad-offers">
+    <div class="ad-heading"><h2>العروض</h2>${button("كل العروض","manage:catalog","ChevronLeft","textbtn")}</div>
+    ${offerList(true)}
+  </div>${activityList(true)}</div>
+  <div id="ad-health" class="ad-panel" aria-live="polite">${healthPanel()}</div>`;
+}
+function healthPanel(){
+  const checked=data.checkedAt&&Array.isArray(data.tables);
+  const last=checked?"آخر فحص ناجح "+adminTime(data.checkedAt)+" بتوقيت الرياض":"لم يكتمل الفحص";
+  return `<div><h2>حالة النظام</h2><small>${last}</small></div>
+    ${adminUnavailable||!checked?'<span class="ad-offline">تعذّر التحقق من الاتصال. حاول مرة أخرى.</span>':
+      `<span class="ad-online">${icon("CircleCheck",18)}الخادم يستجيب</span>
+       <span class="ad-online">${icon("CircleCheck",18)}قاعدة البيانات متصلة</span>`}
+    <div class="tools">${checked&&!adminUnavailable?button("جداول قاعدة البيانات","adminTables","Layers","outline"):""}
+    ${button("فحص الآن","adminRefresh","HeartPulse","outline")}</div>`;
+}
+function adminTables(){
+  const labels={users:"كل الحسابات",sessions:"جلسات الدخول",plans:"الخطط الشهرية",expenses:"المصروفات",
+    ai_insights:"التحليل السلوكي",occasions:"المناسبات",offers:"العروض",settings:"الإعدادات",audit:"سجل الأنشطة"};
+  openModal("جداول قاعدة البيانات",`<p class="ad-hint">يعرض الجدول الأعداد فقط. يشمل عدد الحسابات حسابات الإدارة والتجربة.</p>
+    <table class="ad-tables"><thead><tr><th>الجدول</th><th>الاسم في SQLite</th><th>السجلات</th></tr></thead>
+    <tbody>${data.tables.map(t=>`<tr><td>${esc(labels[t.name])}</td><td><bdi>${esc(t.name)}</bdi></td><td>${t.count}</td></tr>`).join("")}</tbody></table>`);
+}
+async function adminRefresh(){
+  const region=document.getElementById("ad-health");
+  if(region)region.innerHTML='<span role="status">جارٍ فحص الاتصال بالخادم وقاعدة البيانات…</span>';
+  try{
+    await refresh();
+    if(data.admin)showToast(adminTab==="history"?"تم تحديث السجل":"تم تحديث حالة النظام");
+  }catch(error){
+    adminUnavailable=true;
+    if(region?.isConnected&&document.querySelector(".ad-body"))render();
+    throw error;
+  }
+}
+function offerState(o){return o.active?"live":o.start>data.today?"future":"ended";}
+const offerLabels={live:"متاح",future:"قادم",ended:"انتهى"};
+function adminCatalog(){
+  return `<div class="ad-panel ad-offers"><div class="ad-find">
+    <label>${icon("Search",19)}<input id="ad-search" type="search" aria-label="بحث في العروض" placeholder="ابحث باسم المنتج أو المناسبة أو الرمز" value="${esc(offerQuery)}"></label>
+    <select id="ad-filter" aria-label="حالة العرض">${Object.entries({all:"كل العروض",...offerLabels}).map(([id,v])=>
+      `<option value="${id}" ${offerScope===id?"selected":""}>${v}</option>`).join("")}</select>
+  </div><div id="ad-results">${offerList(false)}</div></div>`;
+}
+function offerList(short){
+  const order={live:0,future:1,ended:2};
+  const offerings=data.catalog.filter(o=>short||((offerScope==="all"||offerState(o)===offerScope)&&
+    [o.title,o.occasion,o.code].some(x=>x.toLowerCase().includes(offerQuery.trim().toLowerCase()))))
+    .sort((a,b)=>order[offerState(a)]-order[offerState(b)]||
+      (offerState(a)==="ended"?b.end.localeCompare(a.end):a.start.localeCompare(b.start)));
+  if(!offerings.length)return `<p class="ad-empty">${data.catalog.length?"لا توجد عروض مطابقة. جرّب اسمًا آخر أو غيّر حالة العرض.":"لا توجد عروض. اضغط «إضافة عرض» لإنشاء أول عرض."}</p>`;
+  return `<div class="ad-list ${short?"ad-short":"ad-full"}">
+    <div class="ad-cols"><span>المنتج والرمز</span>${short?"":"<span>المناسبة وفترة العرض</span>"}<span>بعد الخصم</span><span>الحالة</span><span></span></div>
+    ${offerings.slice(0,short?4:undefined).map(o=>{
+      const status=offerState(o);
+      const sym=/دراس|كتاب|مدرس/.test(o.title)?"GraduationCap":/منزل/.test(o.title)?"House":/سلة|غذا/.test(o.title)?"ShoppingCart":/سماع|إلكترون/.test(o.title)?"Smartphone":"Gift";
+      return `<div class="ad-line"><div class="ad-item"><span class="ad-symbol" data-kind="${sym}">${icon(sym,20)}</span>
+        <div><strong>${esc(o.title)}${o.example?" <small>· تجريبي</small>":""}</strong><bdi dir="ltr">${esc(o.code)}</bdi></div></div>
+        ${short?"":`<div class="ad-period">${esc(o.occasion)}<small>${adminDay(o.start)} – ${adminDay(o.end)}</small></div>`}
+        <div class="ad-price"><strong>${sar(o.net)}</strong><small>خصم <bdi dir="ltr">${o.discount}%</bdi></small></div>
+        <span class="ad-state ${status}">${offerLabels[status]}</span>
+        <div class="ad-actions"><button data-do="editOffer:${o.id}" aria-label="تعديل ${esc(o.title)}">${icon("Pencil",16)}تعديل</button>
+          ${short?"":`<button data-do="removeOffer:${o.id}" aria-label="حذف ${esc(o.title)}">${icon("Trash2",16)}حذف</button>`}</div>
+      </div>`;
+    }).join("")}</div>`;
+}
+function editOffer(id){
+  const o=id?data.catalog.find(row=>row.id===Number(id)):null;
+  if(id&&!o)throw new Error("لم يعد العرض موجودًا. حدّث الصفحة.");
+  const start=o?.start||data.today;
+  openModal(o?"تعديل العرض":"إضافة عرض",`<form id="offer">
+    ${o?`<input type="hidden" name="offerId" value="${o.id}">`:""}
+    ${field("اسم المنتج","title","text",o?.title,"required maxlength=80 placeholder='مثال، سلة غذائية'")}
+    <div class="grid2">
+      ${field("المناسبة","occasion","text",o?.occasion,"required maxlength=80 placeholder='مثال، اليوم الوطني'")}
+      ${field("رمز الخصم","code","text",o?.code,"required dir=ltr maxlength=30 placeholder='SAVE10'")}
+      ${numeric("السعر قبل الخصم","price",o?(o.price/100).toFixed(2):"")}
+      ${field("نسبة الخصم (%)","discount","number",o?.discount,"required min=1 max=100 step=1 placeholder=10")}
+      ${field("بداية العرض","start","date",start,"required")}
+      ${field("آخر يوم للعرض","end","date",o?.end||start,"required")}
+    </div>
+    <div class="ad-net"><span>السعر بعد الخصم</span><strong id="ad-net-value" aria-live="polite"></strong></div>
+    <div class="ad-save">${submit(o?"حفظ التعديلات":"حفظ العرض","Check")}${button("إلغاء","close",null,"outline")}</div>
+  </form>`);
+  updateNet(modal.querySelector("form"));
+}
+function updateNet(form){
+  const {price,discount,start,end,code}=form.elements;
+  const value=halalas(price.value), pct=discount.valueAsNumber;
+  code.setCustomValidity(code.value&&!/^[a-zA-Z0-9_-]+$/.test(code.value.trim())?"استخدم حروفًا إنجليزية أو أرقامًا أو الرمزين - و _ فقط.":"");
+  end.setCustomValidity(start.value>end.value&&end.value?"اختر تاريخ انتهاء يوافق بداية العرض أو يأتي بعدها.":"");
+  form.querySelector("#ad-net-value").innerHTML=value>0&&Number.isInteger(pct)&&pct>=1&&pct<=100?
+    sar(Math.round(value*(100-pct)/100)):"—";
+}
+let preference="accounts", accountQuery="", accountPage=1, accountList=[], accountRequest=0;
+function clearAccounts(){
+  ++accountRequest;
+  accountList=[];
+  accountQuery="";
+  accountPage=1;
+}
+function adminSettings(){
+  if(!data.localAccounts)return alertForm();
+  const tabs=[["accounts","UserRound","الحسابات المسجلة"],["alerts","BellRing","تنبيهات الصرف"]];
+  return `<div class="ad-prefs" role="group" aria-label="أقسام الإعدادات">
+    ${tabs.map(([id,symbol,title])=>`<button data-do="prefs:${id}" aria-pressed="${preference===id}">
+       ${icon(symbol,18)}${title}</button>`).join("")}
+  </div>${preference==="alerts"?alertForm():`<section class="ad-panel ad-accounts">
+    <div class="account-title"><h2>إدارة الحسابات</h2>
+      <label class="account-search">${icon("Search",18)}
+      <input id="accountSearch" type="search" aria-label="بحث بالاسم أو البريد الإلكتروني" maxlength="100"
+        placeholder="الاسم أو البريد الإلكتروني" value="${esc(accountQuery)}" autocomplete="off"></label>
+    </div>
+    <div id="account-list" aria-live="polite"></div>
+  </section>`}`;
+}
+async function readAccounts(){
+  const panel=document.getElementById("account-list");
+  if(!panel||!data?.admin||!data.localAccounts)return;
+  const current=++accountRequest;
+  accountList=[];
+  panel.innerHTML='<p class="ad-hint" role="status">جارٍ تحميل الحسابات…</p>';
+  try{
+    const result=await request("admin",{task:"accounts",q:accountQuery.trim(),page:accountPage});
+    if(!panel.isConnected||current!==accountRequest)return;
+    if(!Array.isArray(result.users))throw new Error("تعذر تحميل الحسابات.");
+    if(!result.users.length&&accountPage>1){
+      accountPage=Math.max(1,accountPage-1);
+      return readAccounts();
+    }
+    accountPage=result.page;
+    accountList=result.users;
+    if(!accountList.length){
+      panel.innerHTML=empty(accountQuery.trim()?"لا يوجد حساب يطابق البحث.":"لا توجد حسابات مسجلة حتى الآن.","UserRound");
+      return;
+    }
+    panel.innerHTML=`<div class="account-grid account-labels"><span>الاسم والبريد الإلكتروني</span><span>الحالة</span><span>الإجراءات</span></div>
+    ${accountList.map(u=>`<div class="account-grid account-record">
+      <div class="account-identity"><i>${icon("UserRound",21)}</i><div><strong><bdi>${esc(u.name)}</bdi></strong>
+        <bdi dir="ltr">${esc(u.email)}</bdi></div></div>
+      <span class="ad-state ${u.is_active?"live":"ended"}">${u.is_active?"نشط":"معطّل"}</span>
+      <div class="account-controls">
+        <button data-do="${u.is_active?"disable":"enable"}:${u.id}" aria-label="${u.is_active?"تعطيل":"تفعيل"} حساب ${esc(u.name)}">${icon(u.is_active?"LockKeyhole":"CircleCheck",16)}${u.is_active?"تعطيل":"تفعيل"}</button>
+        <button data-do="deleteAccount:${u.id}" aria-label="حذف حساب ${esc(u.name)}">${icon("Trash2",16)}حذف</button>
+      </div></div>`).join("")}
+      ${result.pages>1?`<div class="account-paging">
+        <button data-do="accountPage:${accountPage-1}" ${accountPage<=1?"disabled":""}>السابق</button>
+        <span>صفحة ${accountPage} من ${result.pages}</span>
+        <button data-do="accountPage:${accountPage+1}" ${accountPage>=result.pages?"disabled":""}>التالي</button>
+      </div>`:""}`;
+  }catch(err){
+    if(panel.isConnected&&current===accountRequest)
+      panel.innerHTML=`<p class="error">${esc(errorText(err))}</p>${button("إعادة المحاولة","retryAccounts",null,"outline")}`;
+  }
+}
+function confirmAccount(task,id){
+  const user=accountList.find(u=>String(u.id)===id);
+  if(!user||!data.admin||!data.localAccounts)return;
+  const [title,message,label]={
+    disable:["تعطيل الحساب؟","سيخرج المستخدم من جميع الجلسات ولن يستطيع تسجيل الدخول حتى تعيد تفعيل حسابه. ستبقى بياناته محفوظة.","تأكيد التعطيل"],
+    enable:["تفعيل الحساب؟","سيتمكن المستخدم من تسجيل الدخول مجددًا بكلمة مروره الحالية.","تأكيد التفعيل"],
+    deleteAccount:["حذف الحساب نهائيًا؟","سيُحذف الحساب وجميع خططه ومصروفاته وتحليلاته. لا يمكن التراجع عن الحذف.","حذف الحساب نهائيًا"]
+  }[task];
+  const remove=task==="deleteAccount";
+  openModal(title,`<form class="stack" id="accountAction" data-task="${task}" data-id="${id}">
+    <div class="account-selected"><strong><bdi>${esc(user.name)}</bdi></strong><bdi dir="ltr">${esc(user.email)}</bdi></div>
+    <p>${message}</p>
+    ${remove?'<label class="checkrow"><input type="checkbox" id="deleteAck" required>أؤكد حذف هذا الحساب وبياناته نهائيًا.</label>':""}
+    <p role="alert" class="error" hidden></p>
+    <div class="account-confirm">${button("إلغاء","close",null,"outline")}
+      <button type="submit" class="btn ${remove?"account-danger":"primary"}">${label}</button></div></form>`);
+  const form=document.getElementById("accountAction");
+  form.accountEmail=user.email;
+  form.querySelector("[data-do=close]").focus();
+}
+let accountTimer;
+document.addEventListener("input",event=>{
+  const input=event.target;
+  if(input.id!=="accountSearch")return;
+  clearTimeout(accountTimer);
+  accountQuery=input.value;accountPage=1;accountList=[];++accountRequest;
+  document.getElementById("account-list").replaceChildren();
+  accountTimer=setTimeout(()=>{if(input.isConnected)readAccounts();},220);
+});
+function alertForm(){
+  return `<div class="ad-alerts"><form class="ad-panel" id="threshold">
+    <h2>تنبيهات الصرف</h2>
+    <p>يظهر التنبيه في الرئيسية والمصروفات عندما تبلغ المصروفات المسجلة النسبة المحددة من المتاح بعد الالتزامات.</p>
+    ${field("نسبة التنبيه لجميع المستخدمين (%)","threshold","number",data.threshold,"required min=1 max=100 step=1")}
+    <div class="ad-presets">${[60,70,80,90,100].map(n=>`<button type="button" dir="ltr" data-do="setLimit:${n}" aria-pressed="${data.threshold===n}">${n}%</button>`).join("")}</div>
+    <small class="ad-saved">النسبة المحفوظة الآن <bdi dir="ltr">${data.threshold}%</bdi></small>
+    ${submit("حفظ نسبة التنبيه","Check")}
+    </form><div class="ad-panel"><h2>ما الذي يراه المستخدم؟</h2>
+      <div id="ad-example" aria-live="polite">${thresholdExample(data.threshold)}</div>
+    </div></div>`;
+}
+function thresholdExample(value){
+  if(!Number.isInteger(value)||value<1||value>100)return '<p class="error">اختر عددًا صحيحًا من 1 إلى 100.</p>';
+  return `<div class="ad-meter"><i style="width:${value}%"></i></div>
+    <div class="warning">${icon("BellRing",19)}<span>استهلكت <bdi dir="ltr">${value}%</bdi> من المتاح بعد الالتزامات.</span></div>
+    <small>المتاح للصرف = دخل الشهر − الالتزامات الشهرية</small>`;
+}
+function previewLimit(form){
+  const value=form.elements.threshold.valueAsNumber;
+  document.getElementById("ad-example").innerHTML=thresholdExample(value);
+  form.querySelectorAll("[data-do]").forEach(el=>el.setAttribute("aria-pressed",el.dataset.do==="setLimit:"+value));
+}
+function activityRows(rows){
+  return rows.map(r=>{
+    const when=r.stamp.replace(" ","T")+"Z";
+    const time=adminDate(when,{day:"numeric",month:"short",year:"numeric",hour:"numeric",minute:"2-digit"});
+    const sym=/عرض/.test(r.action)?"Tag":/تنبيه|إعداد/.test(r.action)?"Bell":/دخول|خروج/.test(r.action)?"UserRound":"ReceiptText";
+    return `<div class="ad-event"><i>${icon(sym,17)}</i><div><b>${esc(r.action)}</b><time datetime="${esc(when)}">${time}</time></div></div>`;
+  }).join("");
+}
+function activityList(short){
+  return `<div class="ad-panel ad-history">
+    <div class="ad-heading"><h2>${short?"آخر الأنشطة":"الأنشطة حسب الوقت"}</h2>
+    ${short?button("السجل الكامل","manage:history","ChevronLeft","textbtn"):"<small>بتوقيت الرياض</small>"}</div>
+    <div id="ad-events">${data.audit.length?activityRows(short?data.audit.slice(0,4):data.audit):'<p class="ad-empty">لا توجد أنشطة مسجّلة حتى الآن.</p>'}</div>
+    ${!short&&data.hasMore?button("عرض أنشطة أقدم","olderEvents","ChevronDown","outline"):""}
+  </div>`;
+}
+async function olderEvents(control){
+  const events=data.audit, before=events.at(-1).id;
+  const reply=await request("admin",{task:"activity",before});
+  if(!control.isConnected)return;
+  events.push(...reply.audit);
+  data.hasMore=reply.hasMore;
+  document.getElementById("ad-events").insertAdjacentHTML("beforeend",activityRows(reply.audit));
+  if(!reply.hasMore)control.remove();
 }
 async function navigate(target){
   if(target==="offers"||target==="settings"){
@@ -645,12 +1009,25 @@ async function action(control){
       finally{control.innerHTML=old;}
       break;
     }
-    case "sample":{
-      const file=new FormData();
-      file.append("file",new File([sampleStatement()],"REFD-sample.csv",{type:"text/csv"}));
-      return preview((await request("preview",file)).rows);
+    case "remap":return mapStatement();
+    case "readHeader":{
+      const form=control.form;
+      if(!form.elements.header.reportValidity())return;
+      const error=form.querySelector(".error");
+      error.hidden=true;
+      try{await readStatement(form,{header:form.elements.header.value});}
+      catch(err){error.textContent=errorText(err);error.hidden=false;}
+      return;
     }
-    case "logout":await request("logout",{});month="";page="home";loginMode="login";toast.hidden=true;importRows=[];modal.replaceChildren();break;
+    case "logout":
+      await request("logout",{});
+      month="";page="home";loginMode="login";toast.hidden=true;importRows=[];modal.replaceChildren();
+      if(data?.adminPortal){
+        data={adminPortal:true,signedIn:false};
+        adminTab="overview";offerScope="all";offerQuery="";adminUnavailable=false;
+        return adminSignIn();
+      }
+      break;
     case "nav":return navigate(arg);
     case "close":modal.close();return;
     case "add":return addExpense();
@@ -676,10 +1053,38 @@ async function action(control){
       date.setUTCMonth(date.getUTCMonth()+(name==="prev"?-1:1));
       month=date.toISOString().slice(0,7);break;
     }
-    case "delete":case "removeOffer":
-      openModal("تأكيد الحذف",`<p>${name==="delete"?"هل تريد حذف هذا المصروف من السجل؟":"هل تريد حذف هذا العرض؟"}</p><div class="tools">${button("حذف",name==="delete"?"remove:"+arg:"erase:"+arg,"Trash2","danger")}${button("إلغاء","close","","outline")}</div>`);return;
+    case "manage":
+      clearAccounts();preference="accounts";
+      adminTab=arg;
+      offerQuery="";offerScope="all";
+      render();app.scrollTop=0;return;
+    case "prefs":
+      if(!data.admin || !data.localAccounts || preference===arg)return;
+      clearAccounts();preference=arg;render();return;
+    case "accountPage":accountPage=Number(arg);return readAccounts();
+    case "retryAccounts":return readAccounts();
+    case "enable":case "disable":case "deleteAccount":return confirmAccount(name,arg);
+    case "adminTables":return adminTables();
+    case "adminRefresh":return adminRefresh();
+    case "olderEvents":return olderEvents(control);
+    case "newOffer":return editOffer();
+    case "editOffer":return editOffer(arg);
+    case "setLimit":{
+      const form=control.form;
+      form.elements.threshold.value=arg;
+      previewLimit(form);return;
+    }
+    case "removeOffer":{
+      const offer=data.catalog.find(o=>o.id===Number(arg));
+      if(!offer)return;
+      openModal("حذف العرض",`<p>هل تريد حذف عرض «${esc(offer.title)}» بالرمز <bdi>${esc(offer.code)}</bdi>؟</p>
+        <form id="removeOffer"><input type="hidden" name="offerId" value="${offer.id}">
+        <div class="ad-save"><p class="error" role="alert" hidden></p>
+        <button class="btn danger" type="submit">حذف العرض</button>${button("إلغاء","close",null,"outline")}</div></form>`);return;
+    }
+    case "delete":
+      openModal("تأكيد الحذف",`<p>هل تريد حذف هذا المصروف من السجل؟</p><div class="tools">${button("حذف","remove:"+arg,"Trash2","danger")}${button("إلغاء","close","","outline")}</div>`);return;
     case "remove":await request("remove",{id:arg});modal.close();break;
-    case "erase":await request("admin",{task:"remove",id:arg});modal.close();break;
     case "copy":await navigator.clipboard.writeText(arg);showToast("تم نسخ الرمز");return;
     default:return;
   }
@@ -709,6 +1114,7 @@ document.addEventListener("change",async e=>{
   }
   if(el.id==="category")filterRows();
   if(el.id==="scope")updateDeals();
+  if(el.id==="ad-filter"){offerScope=el.value;document.getElementById("ad-results").innerHTML=offerList(false);}
 });
 document.addEventListener("input",e=>{
   if(e.target.form?.id==="auth"){
@@ -719,6 +1125,9 @@ document.addEventListener("input",e=>{
   if(e.target.closest("#profile"))estimate();
   if(e.target.id==="search")filterRows();
   if(e.target.name==="limit")updateDeals();
+  if(e.target.id==="ad-search"){offerQuery=e.target.value;document.getElementById("ad-results").innerHTML=offerList(false);}
+  if(e.target.form?.id==="offer")updateNet(e.target.form);
+  if(e.target.form?.id==="threshold")previewLimit(e.target.form);
 });
 document.addEventListener("focusout",e=>{
   const el=e.target;
@@ -779,14 +1188,51 @@ async function save(form){
     reply=await request("expenses",{rows:[fields]});month=fields.date.slice(0,7);
   }else if(form.id==="upload"){
     if(fields.file.size>2000000)throw new Error("اختر ملفا لا يتجاوز 2 ميجابايت.");
-    const {rows}=await request("preview",f);return preview(rows);
+    statementFile=fields.file;
+    return readStatement(form);
+  }else if(form.id==="mapStatement"){
+    if(fields.header && Number(fields.header)!==statementInfo.header)
+      return readStatement(form,{header:fields.header});
+    statementChoice=fields;
+    return readStatement(form,fields);
   }else if(form.id==="confirm"){
     const rows=importRows.map((r,i)=>f.has("keep"+i)?{...r,category:f.get("cat"+i)}:null).filter(Boolean);
     if(!rows.length)throw new Error("حدد عملية واحدة على الأقل.");
     reply=await request("expenses",{imported:true,rows});
     month=rows.map(r=>r.date).sort().at(-1).slice(0,7);importRows=[];page="expenses";
-  }else if(form.id==="threshold"||form.id==="offer"){
-    await request("admin",{...fields,task:form.id});showToast("تم الحفظ");
+  }else if(form.id==="accountAction"){
+    const {task,id}=form.dataset;
+    if(!data.admin||!data.localAccounts||!form.accountEmail)return;
+    if(task==="deleteAccount"&&!form.querySelector("#deleteAck").checked)return;
+    reply=await request("admin",{task,id,email:form.accountEmail,confirmed:true});
+    modal.close();
+    accountList=[];
+    try{await refresh();}
+    catch(error){
+      adminUnavailable=true;
+      if(document.querySelector(".ad-body"))render();
+      showToast("تم تنفيذ الطلب. حدّث الصفحة لمراجعة الحسابات.");return;
+    }
+    if(data.admin)showToast(reply.message||"تم تحديث الحساب");
+    return;
+  }else if(["threshold","offer","removeOffer"].includes(form.id)){
+    const task=form.id==="removeOffer"?"remove":form.id;
+    if(fields.offerId){fields.id=fields.offerId;delete fields.offerId;}
+    reply=await request("admin",{...fields,task});
+    if(task==="offer"){offerScope="all";offerQuery="";adminTab="catalog";}
+    modal.close();
+    try{await refresh();}
+    catch(error){
+      adminUnavailable=true;
+      if(document.querySelector(".ad-body"))render();
+      showToast("تم الحفظ، لكن تعذّر تحديث الصفحة. حدّثها لرؤية التغيير.");return;
+    }
+    if(task==="offer"&&data.admin){
+      const saved=data.catalog.find(o=>o.code===fields.code.trim());
+      if(saved)document.querySelector('[data-do="editOffer:'+saved.id+'"]')?.closest(".ad-line")?.scrollIntoView({block:"nearest"});
+    }
+    showToast(reply.message||"تم الحفظ");
+    return;
   }
   await refresh();
   modal.close();
